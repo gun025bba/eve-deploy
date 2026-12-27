@@ -290,6 +290,115 @@ rollback_web_tree() { # swap the contents of $WEB and $PREV_WEB through $keep. 0
   web_hint "rollback web stopped at step $step of 3" "$hint"; return 2
 }
 
+# ----- pre-deploy database backup (gateway only: the gateway release is what migrates the DB) -----
+# Every gateway deploy first writes a pg_dump of the conversation DB to the daily backup directory.
+# If the dump cannot be written, the deploy stops before anything is installed or switched (fail closed).
+# Transient failures are retried. The dump connects like the daily backup does: local OS user over the unix socket (peer auth), no password.
+EVE_PG_BACKUP_DIR=${EVE_PG_BACKUP_DIR:-$HOME/llm-serving/backups}
+EVE_PG_DUMP=${EVE_PG_DUMP:-/opt/homebrew/opt/postgresql@18/bin/pg_dump}
+EVE_PG_RESTORE=${EVE_PG_RESTORE:-/opt/homebrew/opt/postgresql@18/bin/pg_restore}
+EVE_PG_DATABASE=${EVE_PG_DATABASE:-llmchat}
+EVE_PG_BACKUP_KEEP=${EVE_PG_BACKUP_KEEP:-14}          # pre-deploy dumps kept (newest first); the daily job also drops dumps older than 14 days
+EVE_PG_BACKUP_RETRIES=${EVE_PG_BACKUP_RETRIES:-3}
+predeploy_backup() { # $1 version being deployed, $2 version live now
+  local dir=$EVE_PG_BACKUP_DIR out try=1 rc=0 n=0 f
+  [ -d "$dir" ] || die "pre-deploy backup: backup directory is missing ($dir)"
+  [ -x "$EVE_PG_DUMP" ] || die "pre-deploy backup: pg_dump is not executable ($EVE_PG_DUMP)"
+  out="$dir/$EVE_PG_DATABASE-predeploy-$(date +%Y%m%d-%H%M%S)-${2:-none}-to-$1.dump"
+  while :; do
+    rm -f "$out.tmp"
+    ( umask 077; "$EVE_PG_DUMP" -Fc -d "$EVE_PG_DATABASE" -f "$out.tmp" ) >/dev/null 2>"$ST/pg_dump.err"; rc=$?
+    if [ "$rc" = 0 ] && [ -s "$out.tmp" ]; then
+      # a dump that pg_restore cannot list is not a backup
+      if [ ! -x "$EVE_PG_RESTORE" ] || "$EVE_PG_RESTORE" -l "$out.tmp" >/dev/null 2>&1; then break; fi
+      rc=invalid
+    fi
+    rm -f "$out.tmp"
+    [ "$try" -lt "$EVE_PG_BACKUP_RETRIES" ] || die "pre-deploy backup failed $try times (pg_dump rc=$rc): deploy stopped before changing anything"
+    log "pre-deploy backup attempt $try failed (pg_dump rc=$rc): retrying"
+    try=$((try + 1)); sleep 3
+  done
+  mv -f "$out.tmp" "$out" || die "pre-deploy backup: cannot finish $out"
+  log "pre-deploy backup ok: $out"
+  # keep the newest $EVE_PG_BACKUP_KEEP pre-deploy dumps
+  ls -t "$dir"/"$EVE_PG_DATABASE"-predeploy-*.dump 2>/dev/null | while IFS= read -r f; do
+    n=$((n + 1)); [ "$n" -gt "$EVE_PG_BACKUP_KEEP" ] && rm -f "$f"
+  done
+  return 0
+}
+
+# ----- /v1/bots check (serving 8.0.0 and later) -----
+# From 8.0.0 the gateway serves GET /v1/bots. After the supervisor reports the new version healthy, the deploy also
+# requires /v1/bots to answer 200 with the default Eve bot in the list; otherwise it rolls back like a failed health check.
+# The gate is the version being checked, not the response: a 404 from an 8.x build is a failure, while 7.x deploys and
+# rollbacks to 7.x (which have no /v1/bots) are not affected.
+EVE_BOTS_URL=${EVE_BOTS_URL:-http://127.0.0.1:8000/v1/bots}
+EVE_API_KEY_FILE=${EVE_API_KEY_FILE:-/opt/eve-gw/etc/api_key}
+EVE_BOTS_WAIT=${EVE_BOTS_WAIT:-15}
+version_has_bots() { # $1 version: true for 8.0.0 and later
+  local major=${1%%.*}
+  case "$major" in ''|*[!0-9]*) return 1;; esac
+  [ "$major" -ge 8 ]
+}
+BOTS_WHY=""
+bots_once() {
+  local body code
+  [ -r "$EVE_API_KEY_FILE" ] || { BOTS_WHY="API key file is not readable"; return 1; }
+  body=$(mktemp "$ST/bots.XXXXXX") || { BOTS_WHY="cannot create a temp file"; return 1; }
+  # the key goes through a header file on stdin, never on the command line
+  code=$( { printf 'Authorization: Bearer '; cat "$EVE_API_KEY_FILE"; printf '\n'; } | curl -s -m 10 -o "$body" -w '%{http_code}' -H @- "$EVE_BOTS_URL" 2>/dev/null)
+  if [ "$code" != 200 ]; then BOTS_WHY="HTTP ${code:-none}"; rm -f "$body"; return 1; fi
+  if python3 - "$body" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+items = d.get("items") if isinstance(d, dict) else None
+sys.exit(0 if isinstance(items, list) and any(isinstance(b, dict) and b.get("is_default") is True for b in items) else 1)
+PY
+  then rm -f "$body"; BOTS_WHY=""; return 0; fi
+  BOTS_WHY="HTTP 200 but no default Eve bot in the list"; rm -f "$body"; return 1
+}
+bots_check() { # $1 version now live. 0 = ok or not required for this version
+  local i=0
+  version_has_bots "$1" || return 0
+  command -v python3 >/dev/null 2>&1 || { BOTS_WHY="python3 is required"; return 1; }
+  while :; do
+    bots_once && { log "/v1/bots ok: default Eve bot present ($1)"; return 0; }
+    [ "$i" -lt "$EVE_BOTS_WAIT" ] || break
+    i=$((i + 1)); sleep 1
+  done
+  log "/v1/bots check failed for $1: $BOTS_WHY"
+  return 1
+}
+# The new gateway passed the supervisor health check but failed /v1/bots: go back to the previous release.
+bots_failed_rollback() { # $1 new version
+  local child rev="" ok=1 back
+  log "gateway $1 failed the /v1/bots check: rolling back to ${FROM_V:-the previous version}"
+  for child in $EVE_SUPERVISOR_CHILDREN; do rev="$child $rev"; done
+  for child in $rev; do
+    supervisor_call rollback "$child" || ok=0
+    [ "$(json_bool "$ST/supervisor.last" ok)" = true ] || ok=0
+  done
+  STATUS=rolled-back
+  if [ "$ok" = 1 ]; then
+    back=$FROM_V
+    if [ -z "$back" ]; then HEALTH=restored
+    elif bots_check "$back"; then HEALTH=restored
+    else HEALTH=restore-failed; fi
+  else
+    HEALTH=restore-failed
+  fi
+  log "rolled back ($HEALTH)"
+}
+# After a manual rollback the state files follow the supervisor only when the restored version passes /v1/bots (8.x).
+rollback_bots_ok() { # $1 restored version
+  bots_check "$1" && return 0
+  STATUS=failed; HEALTH=unhealthy; log "gateway $1 is live after rollback but failed the /v1/bots check"
+  return 1
+}
+
 # ----- commands -----
 do_deploy() { # $1 component $2 version $3 from-dir (may be empty)
   COMPONENT=$1; TO_V=$2; FROM_V=$(cur_version "$1")
@@ -300,6 +409,7 @@ do_deploy() { # $1 component $2 version $3 from-dir (may be empty)
   work=$(mktemp -d "$ST/work.XXXXXX") || die "cannot create a work dir"
   WORK=$work
   if [ "$FROM_V" = "$2" ]; then STATUS=unchanged; HEALTH=ok; log "$1 $2 is already live: nothing to do"; write_result; return 0; fi
+  if [ "$1" = gateway ]; then predeploy_backup "$2" "$FROM_V"; fi
   if [ -n "$3" ]; then
     if [ "$1" = gateway ]; then asset="eve-gateway-$2-darwin-arm64"; else asset="eve-web-$2"; fi
     cp "$3/$asset.tar.gz" "$3/$asset.tar.gz.sha256" "$work/" || die "missing artifact files in $3"; [ -f "$3/manifest.json" ] && cp "$3/manifest.json" "$work/"
@@ -318,6 +428,10 @@ do_deploy() { # $1 component $2 version $3 from-dir (may be empty)
     log "installing gateway $2 (was ${FROM_V:-none})"
     install_release "$work/new" "$2" || die "cannot install the release files"
     if deploy_children "$2"; then
+      if [ "$STATUS" = success ] && ! bots_check "$2"; then
+        bots_failed_rollback "$2"
+        write_result; exit 1
+      fi
       if [ "$STATUS" = success ]; then echo "$FROM_V" >"$ST/gateway.previous"; echo "$2" >"$ST/gateway.version"; log "gateway $2 is live"; fi
       if [ "$STATUS" = unchanged ]; then echo "$2" >"$ST/gateway.version"; log "gateway $2 is already current"; fi
       write_result; return 0
@@ -349,7 +463,9 @@ do_rollback() { # $1 component
   [ -n "$TO_V" ] || die "no previous $1 version is kept"
   log "rolling $1 back $FROM_V -> $TO_V"
   if [ "$1" = gateway ]; then
-    if rollback_children; then echo "$TO_V" >"$ST/gateway.version"; echo "$FROM_V" >"$ST/gateway.previous"; fi
+    if rollback_children; then
+      if rollback_bots_ok "$TO_V"; then echo "$TO_V" >"$ST/gateway.version"; echo "$FROM_V" >"$ST/gateway.previous"; fi
+    fi
   else
     [ -d "$PREV_WEB" ] || die "no previous web tree is kept"
     rollback_web_tree; rc=$?

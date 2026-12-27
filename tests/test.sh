@@ -3,7 +3,7 @@
 # Runs on Linux and macOS (system bash 3.2).   bash tests/test.sh
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); R=$(cd "$HERE/.." && pwd)
-T=$(mktemp -d); PASS=0; FAILN=0
+T=$(mktemp -d); export T; PASS=0; FAILN=0
 cleanup() { [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null; [ -n "${CTL:-}" ] && kill "$CTL" 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT
 ok() { PASS=$((PASS + 1)); printf '  PASS  %s\n' "$1"; }
@@ -12,8 +12,23 @@ check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', want '$3')";
 sha_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi; }
 
 # ---------- fake host ----------
+# fake pg_dump / pg_restore: the deploy takes a pre-deploy backup before every gateway deploy
+mkdir -p "$T/fakebin" "$T/bk"
+cat >"$T/fakebin/pg_dump" <<'SH'
+#!/bin/bash
+out=""; while [ $# -gt 0 ]; do [ "$1" = -f ] && out=$2; shift; done
+echo dump >> "$T/dump.log"
+if [ -f "$T/dump-fail" ]; then echo "pg_dump: simulated failure" >&2; exit 1; fi
+if [ -f "$T/dump-fail-once" ]; then rm -f "$T/dump-fail-once"; exit 1; fi
+printf 'PGDMP fake' > "$out"
+SH
+printf '#!/bin/bash\n[ -f "$T/restore-bad" ] && exit 1\nexit 0\n' >"$T/fakebin/pg_restore"
+chmod +x "$T/fakebin/pg_dump" "$T/fakebin/pg_restore"
+export EVE_PG_DUMP=$T/fakebin/pg_dump EVE_PG_RESTORE=$T/fakebin/pg_restore EVE_PG_BACKUP_DIR=$T/bk
+printf 'test-key\n' > "$T/api_key"; export EVE_API_KEY_FILE=$T/api_key EVE_BOTS_WAIT=2
 export EVE_ROOT=$T/root EVE_RELEASE_ROOT=$T/root/deploy EVE_CONTROL_SOCKET=$T/run/supervisor.sock EVE_HEALTH_WAIT=4
 PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+export EVE_BOTS_URL=http://127.0.0.1:$PORT/v1/bots
 export EVE_UI_URL=http://127.0.0.1:$PORT/ui/
 mkdir -p "$EVE_ROOT/bin" "$EVE_ROOT/web"
 cat >"$T/srv.py" <<PY
@@ -24,6 +39,13 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         code = 404
         if self.path == "/health": code = 503 if os.path.exists(T+"/unhealthy") else 200
+        elif self.path == "/v1/bots":
+            mode = open(T+"/bots-mode").read().strip() if os.path.exists(T+"/bots-mode") else "ok"
+            if self.headers.get("Authorization") != "Bearer test-key":
+                self.send_response(401); self.end_headers(); return
+            if mode == "404": self.send_response(404); self.end_headers(); return
+            body = b'{"items":[{"name":"Eve","is_default":false}]}' if mode == "nodefault" else b'{"items":[{"name":"Eve","is_default":true}]}'
+            self.send_response(200); self.end_headers(); self.wfile.write(body); return
         elif self.path.startswith("/ui/"):
             f = ROOT+"/web/index.html"; code = 200 if os.path.exists(f) and b"BAD" not in open(f,"rb").read() else 503
         self.send_response(code); self.end_headers()
@@ -441,5 +463,72 @@ unset LIST_FAIL
 export PRS=""; case "$(nvf a.txt 'refs another repo (#9999)')" in *"bump=patch"*"rc=0"*) ok "number only in the message and 404 -> ignored";; *) bad "foreign number: $(nvf a.txt x)";; esac
 export PRS=""; case "$(nvf a.txt 'direct push without a number')" in *"no PR found"*"rc=0"*) ok "no PR at all -> patch, reason says so";; *) bad "no PR reason: $(nvf a.txt x)";; esac
 export PRS="10 11"; export LABELS_10="major,security-approved"; export LABELS_11="no-release"; case "$(nvf a.txt 'two PRs')" in *"skip=true"*"no-release"*"rc=0"*) ok "no-release on one PR wins over major on another";; *) bad "no-release priority: $(nvf a.txt x)";; esac
+
+echo "== pre-deploy backup"
+dumps() { ls "$T/bk"/llmchat-predeploy-*.dump 2>/dev/null | wc -l | tr -d ' '; }
+n0=$(wc -l < "$T/dump.log" | tr -d ' ')
+G=$(mk_gw 4.0.0); $D deploy gateway 4.0.0 --from "$G" >/dev/null 2>&1; check "7.x deploy exits 0" "$?" 0
+check "7.x deploy status success" "$(res status)" success
+check "7.x deploy took one pre-deploy dump" "$(( $(wc -l < "$T/dump.log" | tr -d ' ') - n0 ))" 1
+NEW=$(ls -t "$T/bk"/llmchat-predeploy-*.dump | head -1)
+check "dump is private (0600)" "$(mode_of "$NEW")" 0600
+case "$NEW" in *-to-4.0.0.dump) ok "dump name records the target version";; *) bad "dump name records the target version ($NEW)";; esac
+check "7.x deploy is live" "$(cat "$T/running")" 4.0.0
+# unchanged deploy takes no dump
+n0=$(wc -l < "$T/dump.log" | tr -d ' '); $D deploy gateway 4.0.0 --from "$G" >/dev/null 2>&1
+check "same version again takes no dump" "$(wc -l < "$T/dump.log" | tr -d ' ')" "$n0"
+# dump fails every time: deploy stops before switching
+touch "$T/dump-fail"; G=$(mk_gw 4.1.0); $D deploy gateway 4.1.0 --from "$G" >"$T/ob" 2>&1; check "backup failure exits 1" "$?" 1
+rm -f "$T/dump-fail"
+check "backup failure: still on 4.0.0" "$(cat "$T/running")" 4.0.0
+check "backup failure: state unchanged" "$(cat "$EVE_ROOT/state/gateway.version")" 4.0.0
+check "backup failure: nothing installed" "$([ -d "$EVE_RELEASE_ROOT/releases/4.1.0" ] && echo yes || echo no)" no
+grep -q "pre-deploy backup failed 3 times" "$T/ob" && ok "backup failure: retried 3 times then stopped" || bad "backup failure: retried 3 times then stopped"
+check "backup failure: result status failed" "$(res status)" failed
+[ -z "$(ls "$T/bk"/*.tmp 2>/dev/null)" ] && ok "backup failure: no partial dump left" || bad "backup failure: no partial dump left"
+# transient failure then success
+touch "$T/dump-fail-once"; $D deploy gateway 4.1.0 --from "$G" >/dev/null 2>&1; check "transient backup failure is retried and deploy succeeds" "$?" 0
+check "transient backup failure: now 4.1.0" "$(cat "$T/running")" 4.1.0
+# unreadable dump (pg_restore -l fails) counts as failure
+touch "$T/restore-bad"; G=$(mk_gw 4.2.0); $D deploy gateway 4.2.0 --from "$G" >/dev/null 2>&1; check "dump that pg_restore cannot read stops the deploy" "$?" 1
+rm -f "$T/restore-bad"; check "unreadable dump: still 4.1.0" "$(cat "$T/running")" 4.1.0
+# missing backup directory
+G=$(mk_gw 4.2.0); EVE_PG_BACKUP_DIR=$T/no-such-dir $D deploy gateway 4.2.0 --from "$G" >/dev/null 2>&1; check "missing backup directory stops the deploy" "$?" 1
+# retention: only the newest EVE_PG_BACKUP_KEEP pre-deploy dumps stay
+G=$(mk_gw 4.2.0); EVE_PG_BACKUP_KEEP=3 $D deploy gateway 4.2.0 --from "$G" >/dev/null 2>&1; check "retention deploy exits 0" "$?" 0
+check "retention keeps the newest 3 pre-deploy dumps" "$(dumps)" 3
+check "retention keeps the newest dump" "$([ -f "$(ls -t "$T/bk"/llmchat-predeploy-*.dump | head -1)" ] && ls "$T/bk" | grep -c -- '-to-4.2.0.dump$')" 1
+# web deploy takes no dump
+n0=$(wc -l < "$T/dump.log" | tr -d ' '); W=$(mk_web 4.0.0); $D deploy web 4.0.0 --from "$W" >/dev/null 2>&1
+check "web deploy takes no dump" "$(wc -l < "$T/dump.log" | tr -d ' ')" "$n0"
+
+echo "== /v1/bots check (8.0.0 and later)"
+G=$(mk_gw 8.0.0); $D deploy gateway 8.0.0 --from "$G" >/dev/null 2>&1; check "8.0.0 with default Eve: exit 0" "$?" 0
+check "8.0.0 with default Eve: live" "$(cat "$T/running")" 8.0.0
+grep -q "/v1/bots ok" "$EVE_ROOT/state/deploy.log" && ok "8.0.0 logged the /v1/bots check" || bad "8.0.0 logged the /v1/bots check"
+# rollback from 8.0.0 to 7.x must not need /v1/bots (still failing)
+$D rollback gateway >/dev/null 2>&1; check "rollback 8.0.0 -> 7.x exits 0 even when /v1/bots fails" "$?" 0
+check "rollback to 7.x: live 4.2.0" "$(cat "$T/running")" 4.2.0
+check "rollback to 7.x: state" "$(cat "$EVE_ROOT/state/gateway.version")" 4.2.0
+rm -f "$T/bots-mode"; G=$(mk_gw 8.0.0); $D deploy gateway 8.0.0 --from "$G" >/dev/null 2>&1; check "8.0.0 again after rollback to 7.x" "$(cat "$T/running")" 8.0.0
+echo 404 > "$T/bots-mode"; G=$(mk_gw 8.0.1); $D deploy gateway 8.0.1 --from "$G" >/dev/null 2>&1; check "8.0.1 with /v1/bots 404 exits 1" "$?" 1
+check "8.0.1 404: status rolled-back" "$(res status)" rolled-back
+check "8.0.1 404: supervisor back on 8.0.0" "$(cat "$T/running")" 8.0.0
+check "8.0.1 404: state stays 8.0.0" "$(cat "$EVE_ROOT/state/gateway.version")" 8.0.0
+# here /v1/bots fails for every version, so the restored 8.0.0 fails it too
+check "8.0.1 404: restored 8.0.0 also fails /v1/bots -> restore-failed" "$(res health)" restore-failed
+echo nodefault > "$T/bots-mode"; G=$(mk_gw 8.0.2); $D deploy gateway 8.0.2 --from "$G" >/dev/null 2>&1; check "8.0.2 without a default Eve exits 1" "$?" 1
+check "8.0.2 without default: supervisor back on 8.0.0" "$(cat "$T/running")" 8.0.0
+# 7.x deploy while /v1/bots fails is unaffected
+G=$(mk_gw 7.5.0); $D deploy gateway 7.5.0 --from "$G" >/dev/null 2>&1; check "7.x deploy ignores /v1/bots" "$?" 0
+# deploy 8.x while /v1/bots fails and previous is 7.x: rolled back to 7.x, restored
+G=$(mk_gw 8.1.0); $D deploy gateway 8.1.0 --from "$G" >/dev/null 2>&1; check "8.1.0 failing /v1/bots exits 1" "$?" 1
+check "8.1.0 failing: back on 7.5.0" "$(cat "$T/running")" 7.5.0
+check "8.1.0 failing: health restored (7.x needs no /v1/bots)" "$(res health)" restored
+check "8.1.0 failing: state stays 7.5.0" "$(cat "$EVE_ROOT/state/gateway.version")" 7.5.0
+# missing API key file fails closed on 8.x
+rm -f "$T/bots-mode"; G=$(mk_gw 8.2.0); EVE_API_KEY_FILE=$T/no-key $D deploy gateway 8.2.0 --from "$G" >/dev/null 2>&1; check "8.2.0 without a readable API key exits 1" "$?" 1
+check "8.2.0 without key: back on 7.5.0" "$(cat "$T/running")" 7.5.0
+G=$(mk_gw 8.2.0); $D deploy gateway 8.2.0 --from "$G" >/dev/null 2>&1; check "8.2.0 with default Eve deploys" "$?" 0
 
 echo; echo "passed: $PASS  failed: $FAILN"; [ "$FAILN" = 0 ]
