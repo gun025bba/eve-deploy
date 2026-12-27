@@ -294,7 +294,19 @@ rollback_web_tree() { # swap the contents of $WEB and $PREV_WEB through $keep. 0
 # Every gateway deploy first writes a pg_dump of the conversation DB to the daily backup directory.
 # If the dump cannot be written, the deploy stops before anything is installed or switched (fail closed).
 # Transient failures are retried. The dump connects like the daily backup does: local OS user over the unix socket (peer auth), no password.
-EVE_PG_BACKUP_DIR=${EVE_PG_BACKUP_DIR:-$HOME/llm-serving/backups}
+# The daily backup (com.llmserving.pgbackup -> pg-backup.sh) writes to $HOME/llm-serving/backups, and launchd starts it with
+# HOME = the account home. The deploy job runs as the same OS user, but the runner sets HOME to its own directory
+# (/opt/eve-runner/eve-serving), so $HOME is not the serving user's home here. Use the account home from the user database.
+account_home() {
+  local u h
+  u=$(id -un) || return 1
+  h=$(eval "printf '%s' ~$u" 2>/dev/null) || return 1
+  case "$h" in /*) [ -d "$h" ] && printf '%s\n' "$h";; esac
+}
+if [ -z "${EVE_PG_BACKUP_DIR:-}" ]; then
+  _acct_home=$(account_home)
+  EVE_PG_BACKUP_DIR=${_acct_home:+$_acct_home/llm-serving/backups}
+fi
 EVE_PG_DUMP=${EVE_PG_DUMP:-/opt/homebrew/opt/postgresql@18/bin/pg_dump}
 EVE_PG_RESTORE=${EVE_PG_RESTORE:-/opt/homebrew/opt/postgresql@18/bin/pg_restore}
 EVE_PG_DATABASE=${EVE_PG_DATABASE:-llmchat}
@@ -302,16 +314,18 @@ EVE_PG_BACKUP_KEEP=${EVE_PG_BACKUP_KEEP:-14}          # pre-deploy dumps kept (n
 EVE_PG_BACKUP_RETRIES=${EVE_PG_BACKUP_RETRIES:-3}
 predeploy_backup() { # $1 version being deployed, $2 version live now
   local dir=$EVE_PG_BACKUP_DIR out try=1 rc=0 n=0 f
+  [ -n "$dir" ] || die "pre-deploy backup: cannot find the home directory of $(id -un) in the user database"
   [ -d "$dir" ] || die "pre-deploy backup: backup directory is missing ($dir)"
   [ -x "$EVE_PG_DUMP" ] || die "pre-deploy backup: pg_dump is not executable ($EVE_PG_DUMP)"
   out="$dir/$EVE_PG_DATABASE-predeploy-$(date +%Y%m%d-%H%M%S)-${2:-none}-to-$1.dump"
   while :; do
     rm -f "$out.tmp"
-    ( umask 077; "$EVE_PG_DUMP" -Fc -d "$EVE_PG_DATABASE" -f "$out.tmp" ) >/dev/null 2>"$ST/pg_dump.err"; rc=$?
+    ( umask 077; "$EVE_PG_DUMP" -Fc -d "$EVE_PG_DATABASE" -f "$out.tmp" 2>"$ST/pg_dump.err" ) >/dev/null; rc=$?
     if [ "$rc" = 0 ] && [ -s "$out.tmp" ]; then
-      # a dump that pg_restore cannot list is not a backup
-      if [ ! -x "$EVE_PG_RESTORE" ] || "$EVE_PG_RESTORE" -l "$out.tmp" >/dev/null 2>&1; then break; fi
-      rc=invalid
+      # a dump that pg_restore cannot list is not a backup; without pg_restore it cannot be checked, so it is not trusted
+      if [ ! -x "$EVE_PG_RESTORE" ]; then rc=norestore
+      elif "$EVE_PG_RESTORE" -l "$out.tmp" >/dev/null 2>&1; then break
+      else rc=invalid; fi
     fi
     rm -f "$out.tmp"
     [ "$try" -lt "$EVE_PG_BACKUP_RETRIES" ] || die "pre-deploy backup failed $try times (pg_dump rc=$rc): deploy stopped before changing anything"

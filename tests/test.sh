@@ -494,6 +494,25 @@ touch "$T/restore-bad"; G=$(mk_gw 4.2.0); $D deploy gateway 4.2.0 --from "$G" >/
 rm -f "$T/restore-bad"; check "unreadable dump: still 4.1.0" "$(cat "$T/running")" 4.1.0
 # missing backup directory
 G=$(mk_gw 4.2.0); EVE_PG_BACKUP_DIR=$T/no-such-dir $D deploy gateway 4.2.0 --from "$G" >/dev/null 2>&1; check "missing backup directory stops the deploy" "$?" 1
+# HOME mismatch: the runner sets HOME to its own directory; the default backup dir must follow the account home, not $HOME
+ACCT=$(eval "printf '%s' ~$(id -un)")
+mkdir -p "$T/runnerhome/llm-serving/backups"
+if [ -d "$ACCT/llm-serving/backups" ]; then
+  echo "  SKIP  HOME mismatch test: $ACCT/llm-serving/backups exists on this machine"
+else
+  G=$(mk_gw 4.2.0); env -u EVE_PG_BACKUP_DIR HOME=$T/runnerhome $D deploy gateway 4.2.0 --from "$G" >"$T/ob" 2>&1; check "HOME mismatch: deploy stops when the account backup directory is missing" "$?" 1
+  grep -q "backup directory is missing ($ACCT/llm-serving/backups)" "$T/ob" && ok "HOME mismatch: default backup dir is under the account home" || bad "HOME mismatch: default backup dir is under the account home ($(grep -o 'backup directory is missing ([^)]*)' "$T/ob"))"
+  check "HOME mismatch: nothing written to the runner HOME" "$(ls -A "$T/runnerhome/llm-serving/backups" | wc -l | tr -d ' ')" 0
+  check "HOME mismatch: still 4.1.0" "$(cat "$T/running")" 4.1.0
+fi
+# pg_restore missing: the dump cannot be verified, so the deploy stops
+G=$(mk_gw 4.2.0); EVE_PG_RESTORE=$T/no-such-pg_restore $D deploy gateway 4.2.0 --from "$G" >"$T/ob" 2>&1; check "missing pg_restore stops the deploy" "$?" 1
+grep -q "pg_dump rc=norestore" "$T/ob" && ok "missing pg_restore: reported as norestore" || bad "missing pg_restore: reported as norestore"
+check "missing pg_restore: still 4.1.0" "$(cat "$T/running")" 4.1.0
+[ -z "$(ls "$T/bk"/*.tmp 2>/dev/null)" ] && ok "missing pg_restore: no partial dump left" || bad "missing pg_restore: no partial dump left"
+# pg_dump stderr file is private even when the caller's umask is 022
+touch "$T/dump-fail"; G=$(mk_gw 4.2.0); ( umask 022; $D deploy gateway 4.2.0 --from "$G" >/dev/null 2>&1 ); rm -f "$T/dump-fail"
+check "pg_dump.err is private (0600)" "$(mode_of "$EVE_ROOT/state/pg_dump.err")" 0600
 # retention: only the newest EVE_PG_BACKUP_KEEP pre-deploy dumps stay
 G=$(mk_gw 4.2.0); EVE_PG_BACKUP_KEEP=3 $D deploy gateway 4.2.0 --from "$G" >/dev/null 2>&1; check "retention deploy exits 0" "$?" 0
 check "retention keeps the newest 3 pre-deploy dumps" "$(dumps)" 3
