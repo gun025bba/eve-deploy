@@ -53,6 +53,8 @@ The server is moving to a single login-user account (LaunchAgent); the actual cu
 
 ## Supervisor layout and migrations (contract C4/C5)
 
+- The supervisor LaunchAgent template is maintained in eve-serving at `deploy/supervisor/com.eve.supervisor.plist.template`. Before a cutover or reinstall, run `bash deploy/supervisor/render-plist.sh` from eve-serving to regenerate `~/eve-ops/supervisor/com.eve.supervisor.plist`. The gateway templates under this repository's `deploy/` are for legacy installs without the supervisor.
+
 - `deploy gateway VERSION` unpacks `eve-gw`, `eve-service`, `eve-supervisor` and `eve-admin` into `$EVE_RELEASE_ROOT/releases/<ver>/bin/` (default release root `/opt/eve-gw/deploy`) and sends `{"command":"deploy","child":"<name>","version":"<ver>"}` on the control socket. `EVE_SUPERVISOR_CHILDREN` (default `gateway`) is the child list. Each child’s `executable` in the supervisor config is the path inside the release, `bin/eve-gw` for the gateway.
 - The socket directory must be mode `0700`, owned by the deploy user, and not a symlink. The socket file itself is mode `0600`. eve-deploy refuses anything else.
 - Health, `/_deploy/version`, and automatic rollback belong to eve-supervisor. `result.json` keeps the old summary: `success`, `unchanged`, `rolled-back` (`health` `restored` or `restore-failed`), or `failed`.
