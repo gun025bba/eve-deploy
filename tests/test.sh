@@ -205,6 +205,29 @@ GF=$(mk_gw 1.9.0 'UNHEALTHY RESTORE_FAIL'); $D deploy gateway 1.9.0 --from "$GF"
 check "restore failure: status rolled-back" "$(res status)" rolled-back
 check "restore failure: health restore-failed" "$(res health)" restore-failed
 check "restore failure: state unchanged" "$(cat "$EVE_ROOT/state/gateway.version")" 1.7.0
+# Render legacy gateway plists into a temporary home; installers do not load launchd.
+if OUT=$(mkdir -p "$T/plist-home/Library/LaunchAgents" &&
+  HOME="$T/plist-home" DB_ENV="$T/plist-home/no-db-env" ALLOWED_USERS=test bash "$R/deploy/install-launchd-go.sh" 2>&1 &&
+  cp "$T/plist-home/Library/LaunchAgents/com.llmserving.gateway.plist" "$T/plist-go.plist" &&
+  HOME="$T/plist-home" BIND_IP=127.0.0.2 bash "$R/deploy/install-launchd.sh" 2>&1 &&
+  python3 - "$T/plist-go.plist" "$T/plist-home/Library/LaunchAgents/com.llmserving.gateway.plist" "$T/plist-home/Library/LaunchAgents/com.llmserving.gateway-ts.plist" <<'PY'
+import plistlib, shutil, subprocess, sys
+failed = False
+for path in sys.argv[1:]:
+    with open(path, "rb") as f:
+        p = plistlib.load(f)
+    value = p.get("ExitTimeOut")
+    if type(value) is not int or value != 60:
+        print("%s: ExitTimeOut=%r, expected 60" % (path, value))
+        failed = True
+    if shutil.which("plutil"):
+        r = subprocess.run(["plutil", "-lint", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        if r.returncode:
+            print(r.stdout)
+            failed = True
+sys.exit(1 if failed else 0)
+PY
+); then ok "legacy gateway installers render valid plists with ExitTimeOut=60"; else echo "$OUT"; bad "legacy gateway installers render valid plists with ExitTimeOut=60"; fi
 # the production plist template turns on startup migrations (BE decision, C5). setup no longer edits a gateway daemon.
 grep -q '<key>GW_DB_AUTO_MIGRATE</key><string>true</string>' "$R/deploy/launchd-go/gateway.plist.template" && ok "plist template sets GW_DB_AUTO_MIGRATE=true" || bad "plist template sets GW_DB_AUTO_MIGRATE=true"
 if grep -q 'restart-watcher\|com.llmserving.gateway' "$R/host/setup.sh"; then bad "setup still installs the watcher or gateway daemon"; else ok "setup does not install the watcher or gateway daemon"; fi
